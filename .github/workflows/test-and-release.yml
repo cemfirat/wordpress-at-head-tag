@@ -4,12 +4,45 @@ on:
   pull_request:
   push:
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: Exact stable version to publish; leave empty for tests only
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
+  security_baseline:
+    name: Security baseline
+    uses: cemfirat/repository-governance/.github/workflows/security-baseline.yml@0f5d5016f0a123660a677ef6272e2c048f530f62
+    with:
+      profile: source
+
+  release_intent:
+    name: Release intent and policy tests
+    needs: security_baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.intent.outputs.publish }}
+      version: ${{ steps.intent.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release policy without network or publication
+        run: python3 -m unittest discover -s tests -p test_release_policy.py -v
+      - name: Determine release intent from committed source and event
+        id: intent
+        run: python3 scripts/release_policy.py intent
+
   regression:
+    needs: [security_baseline, release_intent]
+    if: always()
     name: PHP ${{ matrix.php }} regression
     runs-on: ubuntu-latest
     strategy:
@@ -17,8 +50,11 @@ jobs:
       matrix:
         php: ['7.4', '8.3', '8.4', '8.5']
     steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+      - name: Require actual security baseline and release-policy success
+        if: needs.security_baseline.result != 'success' || needs.release_intent.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php }}
           coverage: none
@@ -30,6 +66,8 @@ jobs:
         run: python3 scripts/package.py
 
   wordpress:
+    needs: [security_baseline, release_intent]
+    if: always()
     name: WordPress ${{ matrix.wordpress }} / PHP ${{ matrix.php }} / ${{ matrix.folder }}
     runs-on: ubuntu-latest
     strategy:
@@ -53,8 +91,11 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pwordpress"
           --health-interval=10s --health-timeout=5s --health-retries=10
     steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+      - name: Require actual security baseline and release-policy success
+        if: needs.security_baseline.result != 'success' || needs.release_intent.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php }}
           extensions: mysqli, dom, zip
@@ -84,8 +125,8 @@ jobs:
 
   release:
     name: Publish stable release
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: [regression, wordpress]
+    if: success() && needs.release_intent.outputs.publish == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [security_baseline, release_intent, regression, wordpress]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -93,11 +134,16 @@ jobs:
       group: at-head-tag-release
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Package the tested source
         run: python3 scripts/package.py
       - name: Read release metadata
         id: metadata
+        env:
+          EXPECTED_VERSION: ${{ needs.release_intent.outputs.version }}
         run: |
           python3 - <<'PY'
           import os, pathlib, re
@@ -107,34 +153,25 @@ jobs:
               assert value, name
               return value.group(1)
           version = header('Version')
+          assert version == os.environ['EXPECTED_VERSION'], 'Release intent/version mismatch'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f'tag=v{version}\n')
           notes = f"Requires WordPress: {header('Requires at least')}\nRequires PHP: {header('Requires PHP')}\n\n"
           notes += pathlib.Path('CHANGELOG.md').read_text().split(f'## {version}\n', 1)[1].split('\n## ', 1)[0].strip()
           pathlib.Path('dist/release-notes.md').write_text(notes + '\n')
           PY
-      - name: Publish complete release
+      - name: Publish complete release with verified intent and release evidence
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_VERSION: ${{ needs.release_intent.outputs.version }}
           RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' > "$RUNNER_TEMP/release-draft"; then
-            if [ "$(cat "$RUNNER_TEMP/release-draft")" = false ]; then
-              echo "Release $RELEASE_TAG is already published; nothing to overwrite."
-              exit 0
-            fi
-          else
-            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "At Head Tag $RELEASE_TAG" --notes-file dist/release-notes.md --draft
-          fi
-          gh release upload "$RELEASE_TAG" dist/at-head-tag.zip --clobber
-          gh release edit "$RELEASE_TAG" --notes-file dist/release-notes.md --draft=false --latest
+        run: python3 scripts/release_policy.py publish
 
 
   production_update:
     name: Production updater smoke test
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: [release]
+    if: always() && !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.security_baseline.result == 'success' && needs.release_intent.result == 'success' && needs.regression.result == 'success' && needs.wordpress.result == 'success' && ((needs.release_intent.outputs.publish == 'false' && needs.release.result == 'skipped') || (needs.release_intent.outputs.publish == 'true' && needs.release.result == 'success'))
+    needs: [security_baseline, release_intent, regression, wordpress, release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -149,23 +186,30 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pwordpress"
           --health-interval=10s --health-timeout=5s --health-retries=10
     steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.3'
           extensions: mysqli, dom, zip
           tools: wp-cli:2.12.0
           coverage: none
+      - name: Verify published stable update pair without release writes
+        id: public_versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_policy.py smoke-pair
       - name: Install WordPress and previous public release
         env:
           GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ steps.public_versions.outputs.previous_tag }}
+          CURRENT_TAG: ${{ steps.public_versions.outputs.current_tag }}
         run: |
           set -euo pipefail
-          current_version="$(php -r '$text=file_get_contents("at-head-tag.php"); preg_match("/^ \\* Version: ([0-9.]+)$/m",$text,$m); echo $m[1];')"
-          current_tag="v$current_version"
-          previous_tag="$(gh release list --limit 20 --json tagName --jq ".[] | select(.tagName != \"$current_tag\") | .tagName" | head -n1)"
-          test -n "$previous_tag"
+          previous_tag="$PREVIOUS_TAG"
+          current_tag="$CURRENT_TAG"
+          test -n "$previous_tag" && test -n "$current_tag"
           previous_version="${previous_tag#v}"
+          current_version="${current_tag#v}"
           mkdir -p "$RUNNER_TEMP/previous-release"
           gh release download "$previous_tag" --pattern at-head-tag.zip --dir "$RUNNER_TEMP/previous-release"
           wp core download --path="$RUNNER_TEMP/wordpress" --version=latest
